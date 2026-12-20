@@ -7,8 +7,11 @@ The time between the starts of two consecutive pulses is the channel value (~100
 The decoder:
   * thresholds the audio halfway between its low and high levels (so DC offset and gain don't matter),
   * detects the polarity automatically (the sync gap is the level held for a long time),
-  * measures pulse-to-pulse intervals in samples and converts them to microseconds,
-  * writes each complete frame to a uinput joystick.
+  * locates every pulse edge with sub-sample precision and measures pulse-to-pulse intervals,
+  * writes each channel to a uinput joystick as soon as its closing edge has arrived.
+
+Audio is captured through PipeWire's JACK interface with a small forced quantum (64 samples by default),
+which keeps the time from the edge reaching the sound card to the joystick event at about 2 ms.
 
 Originally based on https://github.com/nigelsim/ppmadapter.
 """
@@ -22,7 +25,25 @@ import sys
 import time
 
 import numpy as np
-import pyaudio
+
+
+def _early_quantum():
+    # PipeWire reads PIPEWIRE_QUANTUM when the JACK client is created, and PortAudio (imported by
+    # sounddevice) creates it at import time, so it has to be set before that import.
+    q = 64
+    for i, a in enumerate(sys.argv):
+        if a == "--quantum" and i + 1 < len(sys.argv):
+            q = int(sys.argv[i + 1])
+        elif a.startswith("--quantum="):
+            q = int(a.split("=", 1)[1])
+    if q > 0:
+        os.environ.setdefault("PIPEWIRE_QUANTUM", f"{q}/48000")
+    return q
+
+
+QUANTUM = _early_quantum()
+import queue  # noqa: E402
+import sounddevice as sd  # noqa: E402
 
 AXES_NAMES = ["ABS_X", "ABS_Y", "ABS_Z", "ABS_RX", "ABS_RY", "ABS_RZ", "ABS_THROTTLE", "ABS_RUDDER"]
 SYNC_US = 3000  # an interval longer than this is the sync gap
@@ -30,11 +51,64 @@ AXIS_MAX = 32767
 DEFAULT_CAL = os.path.join(os.path.expanduser("~"), ".config", "audio2joystick.json")
 
 
-def list_devices(pa):
-    for i in range(pa.get_device_count()):
-        d = pa.get_device_info_by_index(i)
-        if d["maxInputChannels"] > 0:
-            print(f"{i:3d}: {d['name']}  ({int(d['defaultSampleRate'])} Hz)")
+def list_devices():
+    for i, d in enumerate(sd.query_devices()):
+        if d["max_input_channels"] > 0:
+            api = sd.query_hostapis(d["hostapi"])["name"]
+            print(f"{i:3d}: [{api}] {d['name']} ({d['max_input_channels']} in)")
+
+
+def pick_device(spec):
+    """Device index: the given index/name, else the first JACK (PipeWire) capture device, else the default."""
+    devs = sd.query_devices()
+    if spec is not None:
+        if spec.isdigit():
+            return int(spec)
+        for i, d in enumerate(devs):
+            if spec.lower() in d["name"].lower() and d["max_input_channels"] > 0:
+                return i
+        sys.exit(f"No input device matching {spec!r} (see --list)")
+    for i, d in enumerate(devs):
+        api = sd.query_hostapis(d["hostapi"])["name"]
+        if "JACK" in api and d["max_input_channels"] >= 1 and not d["name"].startswith(("PipeWire ALSA", "PortAudio")):
+            return i
+    print("JACK/PipeWire capture device not found, falling back to the default device (higher latency)", file=sys.stderr)
+    return None
+
+
+class AudioInput:
+    """Callback-driven capture: blocks are handed over through a queue as soon as PortAudio delivers them."""
+
+    def __init__(self, device, rate, blocksize):
+        self.q = queue.Queue()
+        self.xruns = 0
+        info = sd.query_devices(device, "input")
+        self.nch = min(2, info["max_input_channels"])
+        self.stream = sd.InputStream(device=device, channels=self.nch, samplerate=rate, dtype="int16",
+                                     blocksize=blocksize, latency="low", callback=self._cb)
+        self.name = info["name"]
+
+    def _cb(self, indata, frames, t, status):
+        if status:
+            self.xruns += 1
+        # age of the newest sample in this block when the callback fired (from PortAudio's ADC timestamp)
+        age = (t.currentTime - t.inputBufferAdcTime) - (frames - 1) / self.stream.samplerate
+        self.q.put((indata.copy(), age, time.perf_counter()))
+
+    def __enter__(self):
+        self.stream.start()
+        return self
+
+    def __exit__(self, *a):
+        self.stream.stop()
+        self.stream.close()
+
+    def read(self, timeout=1.0):
+        """Returns (samples, age of the newest sample at callback time in s, perf_counter at callback) or None."""
+        try:
+            return self.q.get(timeout=timeout)
+        except queue.Empty:
+            return None
 
 
 class PPMDecoder:
@@ -47,6 +121,7 @@ class PPMDecoder:
     """
 
     W = 3  # half window (samples) around each edge
+    HIST = 2048  # samples of history used to estimate the signal levels
 
     def __init__(self, rate):
         self.rate = rate
@@ -60,6 +135,12 @@ class PPMDecoder:
         self.channels = []
         self.in_frame = False
         self.clip_warned = False
+        self.hist = np.zeros(0, np.float32)
+        self.since_levels = 0
+        self.thr = None
+        self.edges = []            # closing edge of each channel of the current frame
+        self.frame_edges = []      # closing edges of the frames returned by the last feed()
+        self.updates = []          # (channel index, value us, absolute sample index of its closing edge) from the last feed()
 
     def _detect_polarity(self, bits):
         # The sync gap is the longest run of one level; pulses are the opposite level.
@@ -72,6 +153,33 @@ class PPMDecoder:
             return None
         return not bits[edges[longest]]
 
+    def _update_levels(self):
+        """Estimate threshold, polarity and the idle/pulse levels from the history. False if there is no signal."""
+        h = self.hist
+        lo, hi = np.percentile(h, 2), np.percentile(h, 98)
+        if hi - lo < 200:
+            self.thr = None
+            return False
+        self.thr = (lo + hi) / 2
+        bits = h > self.thr
+        if self.pulse_high is None:
+            if len(h) < self.HIST:
+                return True
+            self.pulse_high = self._detect_polarity(bits)
+            if self.pulse_high is None:
+                return True
+            if not getattr(self, "quiet", False):
+                print(f"Signal found, pulses are {'high' if self.pulse_high else 'low'}", file=sys.stderr)
+        p = bits == self.pulse_high
+        idle = np.median(h[~p]) if (~p).any() else lo
+        pulse = np.median(h[p]) if p.any() else hi
+        if self.idle is None:
+            self.idle, self.pulse = idle, pulse
+        else:
+            self.idle += 0.5 * (idle - self.idle)
+            self.pulse += 0.5 * (pulse - self.pulse)
+        return True
+
     def _reset(self):
         self.last_edge = None
         self.channels = []
@@ -80,6 +188,8 @@ class PPMDecoder:
     def feed(self, x):
         """Feed int16 samples, return a list of complete frames (lists of channel values in microseconds)."""
         frames = []
+        self.updates = []
+        self.frame_edges = []
         if not self.clip_warned and np.count_nonzero(np.abs(x) >= 32000) > 8:
             print("Warning: input is clipping, lower the capture volume for better precision", file=sys.stderr)
             self.clip_warned = True
@@ -89,27 +199,19 @@ class PPMDecoder:
         keep = 2 * W + 1
         self.tail, self.tail_start = buf[-keep:], start + len(buf) - keep
 
-        lo, hi = np.percentile(x, 2), np.percentile(x, 98)
-        if hi - lo < 200:  # no signal
-            self._reset()
-            return frames
-        thr = (lo + hi) / 2
-        bits = buf > thr
-
-        if self.pulse_high is None:
-            self.pulse_high = self._detect_polarity(bits)
-            if self.pulse_high is None:
+        # Signal levels come from a rolling history (a small chunk may contain no edge at all) and are
+        # recomputed about every 1024 samples, so tiny low-latency chunks stay cheap.
+        self.hist = np.concatenate((self.hist, x))[-self.HIST:]
+        self.since_levels += len(x)
+        if self.thr is None or self.since_levels >= 1024:
+            self.since_levels = 0
+            if not self._update_levels():
+                self._reset()
                 return frames
-            print(f"Signal found, pulses are {'high' if self.pulse_high else 'low'}", file=sys.stderr)
-
-        p = bits == self.pulse_high
-        # levels: median of each state, smoothed across chunks
-        idle, pulse = np.median(buf[~p]) if (~p).any() else lo, np.median(buf[p]) if p.any() else hi
-        if self.idle is None:
-            self.idle, self.pulse = idle, pulse
-        else:
-            self.idle += 0.3 * (idle - self.idle)
-            self.pulse += 0.3 * (pulse - self.pulse)
+        if self.thr is None or self.pulse_high is None:
+            return frames
+        thr = self.thr
+        p = (buf > thr) == self.pulse_high
 
         # pulse starts whose full window lies in buf and that weren't handled in the previous call
         idx = np.flatnonzero(p[1:] & ~p[:-1]) + 1
@@ -130,13 +232,18 @@ class PPMDecoder:
                     # sync gap: this pulse starts a new frame (the previous one is complete)
                     if self.in_frame and len(self.channels) >= 4:
                         frames.append(self.channels)
+                        self.frame_edges.append(self.edges)
                     self.channels = []
+                    self.edges = []
                     self.in_frame = True
                 elif self.in_frame:
                     if 500 <= us <= 2600:
+                        self.updates.append((len(self.channels), us, e))
                         self.channels.append(us)
+                        self.edges.append(e)
                     else:  # glitch: drop frame
                         self.channels = []
+                        self.edges = []
                         self.in_frame = False
             self.last_edge = e
         return frames
@@ -204,20 +311,55 @@ def setup_input(args, quiet=False):
         print(f"Input: {src} port {args.port}" + (f" volume {args.volume}" if args.volume else ""), file=sys.stderr)
 
 
-def frames_from(stream, dec, chunk, args=None):
-    rate = dec.rate
-    last_frame = time.monotonic()
+def pick_channel(audio, rate, seconds=1.0):
+    """The combo jack can deliver the PPM signal on either channel (the other one may carry a
+    differentiated copy); use the one that decodes the most frames."""
+    if audio.nch == 1:
+        return 0
+    blocks, n = [], 0
+    while n < rate * seconds:
+        b = audio.read()
+        if b is None:
+            break
+        blocks.append(b[0])
+        n += len(b[0])
+    if not blocks:
+        return 0
+    data = np.concatenate(blocks)
+    counts = []
+    for ch in range(audio.nch):
+        dec = PPMDecoder(rate)
+        dec.quiet = True
+        counts.append(sum(len(dec.feed(data[i:i + 256, ch])) for i in range(0, len(data), 256)))
+    best = int(np.argmax(counts))
+    print(f"Using input channel {best + 1} ({counts} frames per channel)", file=sys.stderr)
+    return best
+
+
+def decode_blocks(audio, dec, ch, args=None):
+    """Yield (updates, frames, timing) for every audio block; re-select the input port if the signal disappears.
+    timing = (absolute index of the newest sample, its age at callback time, perf_counter at callback)."""
+    last_signal = time.monotonic()
+    n_total = 0
     while True:
-        data = np.frombuffer(stream.read(chunk, exception_on_overflow=False), dtype=np.int16)
-        got = dec.feed(data)
+        b = audio.read()
         now = time.monotonic()
-        if got:
-            last_frame = now
-            yield from got
-        elif args is not None and args.port and now - last_frame > 2:
+        if b is not None:
+            x, age, t_cb = b
+            n_total += len(x)
+            frames = dec.feed(x[:, ch])
+            if dec.updates:
+                last_signal = now
+            yield dec.updates, frames, (n_total - 1, age, t_cb)
+        if args is not None and args.port and now - last_signal > 2:
             print("\nNo PPM signal for 2s, re-selecting input port...", file=sys.stderr)
             setup_input(args, quiet=True)
-            last_frame = now
+            last_signal = now
+
+
+def frames_only(blocks):
+    for _, frames, _ in blocks:
+        yield from frames
 
 
 def calibrate(frames, path, seconds):
@@ -263,7 +405,10 @@ def calibrate(frames, path, seconds):
 
 def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    ap.add_argument("-d", "--device", type=int, help="PyAudio input device index (default: system default)")
+    ap.add_argument("-d", "--device", help="input device index or name (default: PipeWire's JACK capture device)")
+    ap.add_argument("--quantum", type=int, default=64,
+                    help="PipeWire quantum in samples to force while running (default 64 = 1.3 ms); 0 = don't force")
+    ap.add_argument("--channel", type=int, help="input channel 1/2 carrying the signal (default: auto)")
     ap.add_argument("-l", "--list", action="store_true", help="list input devices and exit")
     ap.add_argument("--source", help="PipeWire/PulseAudio source name (default: the default source)")
     ap.add_argument("--port", default="analog-input-headphone-mic",
@@ -274,33 +419,45 @@ def main():
     ap.add_argument("--cal-time", type=float, default=10, help="seconds to move the sticks during calibration")
     ap.add_argument("--cal-file", default=DEFAULT_CAL, help=f"calibration file (default {DEFAULT_CAL})")
     ap.add_argument("--deadzone", type=float, default=0.02, help="center deadzone for centering sticks, 0-1 (default 0.02)")
-    ap.add_argument("--smooth", type=float, default=1.0,
-                    help="1-euro min cutoff in Hz: lower = smoother at rest, 0 disables filtering (default 1.0)")
+    ap.add_argument("--smooth", type=float, default=0,
+                    help="1-euro filter min cutoff in Hz, e.g. 1.0; lower = smoother at rest but adds lag on slow "
+                         "moves (default 0 = off)")
     ap.add_argument("--beta", type=float, default=0.05, help="1-euro speed coefficient: higher = less lag on fast moves")
     ap.add_argument("-n", "--dry-run", action="store_true", help="don't create a joystick, only print values")
     ap.add_argument("-v", "--verbose", action="store_true", help="print values")
+    ap.add_argument("--stats", type=float, metavar="SECONDS",
+                    help="measure latency (edge at the ADC -> joystick event sent) for SECONDS, print it and exit")
     args = ap.parse_args()
 
-    pa = pyaudio.PyAudio()
     if args.list:
-        list_devices(pa)
+        list_devices()
         return
 
     setup_input(args)
-    chunk = 1024
-    stream = pa.open(format=pyaudio.paInt16, channels=1, rate=args.rate, input=True,
-                     frames_per_buffer=chunk, input_device_index=args.device)
-    dec = PPMDecoder(args.rate)
-    frames = frames_from(stream, dec, chunk, args)
+    out = None if args.calibrate else setup_output(args)
+    device = pick_device(args.device)
+    audio = AudioInput(device, args.rate, QUANTUM if QUANTUM > 0 else 0)
+    with audio:
+        print(f"Audio: {audio.name}, quantum {os.environ.get('PIPEWIRE_QUANTUM', 'default')}", file=sys.stderr)
+        ch = args.channel - 1 if args.channel else pick_channel(audio, args.rate)
+        dec = PPMDecoder(args.rate)
+        blocks = decode_blocks(audio, dec, ch, args)
+        if args.calibrate:
+            calibrate(frames_only(blocks), args.cal_file, args.cal_time)
+            return
+        run(args, blocks, out)
 
-    if args.calibrate:
-        try:
-            calibrate(frames, args.cal_file, args.cal_time)
-        finally:
-            stream.close()
-            pa.terminate()
-        return
 
+def report_latency(lat, args):
+    lat = np.array(lat) * 1000
+    print(f"\nLatency from a channel's closing edge at the ADC to the joystick event "
+          f"({len(lat)} values in {args.stats:.0f}s):", file=sys.stderr)
+    print(f"  mean {lat.mean():.2f} ms   median {np.median(lat):.2f} ms   p99 {np.percentile(lat, 99):.2f} ms"
+          f"   max {lat.max():.2f} ms", file=sys.stderr)
+
+
+def setup_output(args):
+    """Axis mapping, filters and the uinput device (created before audio starts, so no audio queues up meanwhile)."""
     maps = [ChannelMap(deadzone=args.deadzone) for _ in AXES_NAMES]
     if os.path.exists(args.cal_file):
         with open(args.cal_file) as fh:
@@ -323,39 +480,54 @@ def main():
         except PermissionError:
             sys.exit("No permission for /dev/uinput. Run with sudo, or install the udev rule from the README.")
         print(f"Virtual joystick created: {ui.device.path}", file=sys.stderr)
+    else:
+        axes = ecodes = None
+    return maps, filters, ui, axes, ecodes
 
+
+def run(args, blocks, out):
+    maps, filters, ui, axes, ecodes = out
     print("Listening... (Ctrl+C to stop)", file=sys.stderr)
-    last_n, last_out = None, [None] * len(AXES_NAMES)
+    n_axes = len(AXES_NAMES)
+    last_n, last_out, shown = None, [None] * n_axes, [0] * n_axes
+    last_print = 0.0
     try:
-        for frame in frames:
-            if len(frame) != last_n:
-                last_n = len(frame)
-                print(f"\nDecoding {last_n} channels", file=sys.stderr)
+        lat, t_stop = [], (time.monotonic() + args.stats) if args.stats else None
+        for updates, frames, (last_idx, age, t_cb) in blocks:
+            for f in frames:
+                if len(f) != last_n:
+                    last_n = len(f)
+                    print(f"\nDecoding {last_n} channels", file=sys.stderr)
+            # every channel goes out as soon as its closing edge has been decoded
+            changed = False
             t = time.monotonic()
-            out = []
-            for i, us in enumerate(frame[:len(AXES_NAMES)]):
+            for i, us, _ in updates:
+                if i >= n_axes:
+                    continue
                 if args.smooth > 0:
                     us = filters[i](us, t)
-                out.append(int(round(maps[i](us) * AXIS_MAX)))
-            if ui:
-                changed = False
-                for i, v in enumerate(out):
-                    if v != last_out[i]:
-                        ui.write(ecodes.EV_ABS, axes[i], v)
-                        last_out[i] = v
-                        changed = True
-                if changed:
-                    ui.syn()
-            if args.verbose or args.dry_run:
-                print("\r" + " ".join(f"{v:6d}" for v in out), end="", flush=True)
+                v = int(round(maps[i](us) * AXIS_MAX))
+                shown[i] = v
+                if ui and v != last_out[i]:
+                    ui.write(ecodes.EV_ABS, axes[i], v)
+                    last_out[i] = v
+                    changed = True
+            if changed:
+                ui.syn()
+            if t_stop:
+                t_sent = time.perf_counter()
+                lat += [(last_idx - e) / args.rate + age + (t_sent - t_cb) for _, _, e in updates]
+                if time.monotonic() > t_stop:
+                    report_latency(lat, args)
+                    return
+            if (args.verbose or args.dry_run) and updates and t - last_print > 0.05:
+                last_print = t
+                print("\r" + " ".join(f"{v:6d}" for v in shown), end="", flush=True)
     except KeyboardInterrupt:
         pass
     finally:
-        stream.close()
-        pa.terminate()
         if ui:
             ui.close()
-
 
 if __name__ == "__main__":
     main()
