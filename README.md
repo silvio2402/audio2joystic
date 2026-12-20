@@ -94,3 +94,7 @@ gaps, and moves a fake joystick to match.
 - Original script by [artgopi](https://github.com/artgopi/audio2joystic)
 - Based on [ppmadapter](https://github.com/nigelsim/ppmadapter) by nigelsim
 - Rewritten by [silvio2402](https://github.com/silvio2402)
+
+## License
+
+[GPL-3.0](LICENSE), the same license as [ppmadapter](https://github.com/nigelsim/ppmadapter), which this is based on.
