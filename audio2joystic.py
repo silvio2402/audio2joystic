@@ -12,6 +12,9 @@ The decoder:
 
 Audio is captured through PipeWire's JACK interface with a small forced quantum (64 samples by default),
 which keeps the time from the edge reaching the sound card to the joystick event at about 2 ms.
+
+Original script by artgopi (https://github.com/artgopi/audio2joystic), based on
+ppmadapter by nigelsim (https://github.com/nigelsim/ppmadapter). Rewritten by silvio2402.
 """
 
 import argparse

@@ -88,3 +88,9 @@ Your remote only sends stick positions 50 times a second, so a stick movement ca
 Your remote sends the stick positions as beeps. Each stick is one gap between two beeps, and a
 longer gap means the stick is further over. The program listens through the mic jack, measures the
 gaps, and moves a fake joystick to match.
+
+## Credits
+
+- Original script by [artgopi](https://github.com/artgopi/audio2joystic)
+- Based on [ppmadapter](https://github.com/nigelsim/ppmadapter) by nigelsim
+- Rewritten by [silvio2402](https://github.com/silvio2402)
